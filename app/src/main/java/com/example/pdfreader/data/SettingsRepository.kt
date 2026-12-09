@@ -16,6 +16,27 @@ class SettingsRepository(context: Context) {
     private val _fullScreen = MutableStateFlow(prefs.getBoolean(KEY_FULL_SCREEN, false))
     val fullScreen: StateFlow<Boolean> = _fullScreen
 
+    private val _pagedMode = MutableStateFlow(prefs.getBoolean(KEY_PAGED_MODE, true))
+    val pagedMode: StateFlow<Boolean> = _pagedMode
+
+    fun setPagedMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PAGED_MODE, enabled).apply()
+        _pagedMode.value = enabled
+    }
+
+    fun togglePagedMode() {
+        setPagedMode(!_pagedMode.value)
+    }
+
+    fun pairSwapForBook(bookId: Long, defaultValue: Boolean = false): Boolean =
+        prefs.getBoolean(pairSwapBookKey(bookId), defaultValue)
+
+    fun setPairSwapForBook(bookId: Long, enabled: Boolean) {
+        prefs.edit().putBoolean(pairSwapBookKey(bookId), enabled).apply()
+    }
+
+    private fun pairSwapBookKey(bookId: Long) = "pair_swap_book_$bookId"
+
     fun setDarkMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_MODE, enabled).apply()
         _darkMode.value = enabled
@@ -44,5 +65,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_DARK_MODE = "dark_mode"
         private const val KEY_ZOOM = "zoom"
         private const val KEY_FULL_SCREEN = "full_screen"
+        private const val KEY_PAGED_MODE = "paged_mode"
     }
 }
