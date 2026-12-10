@@ -1,87 +1,60 @@
 # Pdf_Reader
 
-一个基于 Kotlin + Jetpack Compose 的 Android PDF 阅读器示例，支持书架导入、封面缩略图、连续滚动阅读、缩放、日夜模式、语音朗读与沉浸式全屏阅读。
+Kotlin + Jetpack Compose 编写的 Android PDF 阅读器，支持书架管理、逐页/连续阅读、阅读进度恢复、书签、OCR 横排重排和繁简切换。
 
 ## 功能
 
-- 书架
-  - SAF 选择/导入 PDF
-  - 两列网格展示
-  - PDF 首页面渲染为封面缩略图（内存 + 磁盘缓存）
-- 阅读
-  - 连续滚动阅读（按页渲染）
-  - 缩放（横向滚动仅在放大时启用）
-  - 白天/黑色模式（黑色模式对页面做反色显示）
-- 语音朗读
-  - 朗读当前页（PDFBox-Android 提取文本 + Android TTS）
-  - 为了首屏速度，PDF 文本解析延迟到首次点击朗读时才加载
-- 沉浸式全屏
-  - 隐藏状态栏/导航栏，并支持铺满挖孔/刘海区域
-  - 单击页面呼出/隐藏底部控制条（自动隐藏）
+### 书架与文件管理
+
+- 通过 Android 文件选择器导入 PDF，并保存持久读取权限。
+- 两列书架显示 PDF 封面缩略图。缩略图使用内存 LRU 和磁盘缓存，并限制并发生成数量。
+- PDF 被移动或删除后，可从书籍右上角菜单选择“重新定位 PDF 文件”。重新定位会保留原书籍记录、阅读进度、书签和每本书的阅读设置。
+- 缩略图或阅读器无法打开失效 URI 时显示占位图或重新导入提示，不因文件不存在而崩溃。
+
+### 阅读
+
+- 支持逐页阅读和连续滚动；页面先显示约 480 像素宽的预览，再在后台替换为高清渲染结果。
+- 页面自动检测并裁剪大面积白边。渲染位图使用有内存上限的 LRU 缓存。
+- 横版 PDF 页面可按右半页、左半页拆分阅读；可按每本书单独切换相邻页面的顺序。
+- 自动保存当前阅读页序号，重新打开书籍时恢复上次位置。
+- 支持输入页码跳转、添加/查看/删除书签。
+- 支持缩放、深色主题、页面反色、全屏阅读和 Android 文字转语音。
+- 阅读器选项收纳在标题栏右侧菜单中；全屏模式下轻点页面可呼出菜单。
+
+### OCR 横排文字
+
+- 对 PDF 文字层/OCR 文字层提取文字，并按字符坐标恢复竖排文字的列序、标点位置，再横排显示。
+- 可编辑并保存每个 PDF 页面的 OCR 校正文字，也可恢复原始 OCR 结果。
+- 可在横排模式下切换繁体中文或简体中文。转换使用 OpenCC，状态按书籍保存。
+- 可随时切回原始 PDF 页面。OCR 校正和繁简转换只影响横排文字显示，不修改原 PDF。
+- PDFBox 使用临时文件缓存解析内容，以减少大型 PDF 加载时的内存占用。
 
 ## 技术栈
 
-- UI：Jetpack Compose + Material3 + Navigation-Compose
-- 数据：Room（记录书籍信息与阅读进度）
-- PDF 渲染：Android `PdfRenderer`（按页渲染 Bitmap）
-- 文本提取：`com.tom-roush:pdfbox-android`
+- UI：Jetpack Compose、Material 3、Navigation Compose
+- PDF 页面渲染：Android `PdfRenderer`
+- OCR/文字层读取：PDFBox Android
+- 繁简转换：OpenCC4J
+- 数据持久化：Room；阅读、书签、OCR 校正和每本书的设置分别保存
 - 语音：Android `TextToSpeech`
-- 设置：SharedPreferences（缩放倍率、深色模式、全屏开关）
 
-## 实现说明
+数据库从版本 1 升级到版本 2 时，会通过 Room migration 新增书签和 OCR 校正表，不会清除已有书架数据。
 
-### 1) 书架与导入
+## 构建与安装
 
-- 通过 SAF 打开 PDF（`OpenDocument`），对选中文件调用 `takePersistableUriPermission` 持久化读取权限，避免下次打开丢权限。
-- 书籍信息持久化到 Room：标题、Uri、总页数、上次阅读页等。
-- 导入时读取页数属于 IO 操作，放在后台线程执行，减少卡顿。
+要求 Android Studio、JDK 17 和 Android SDK。项目 `minSdk` 为 29。
 
-相关代码：
-- [MainActivity.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/MainActivity.kt)
-- [BooksRepository.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/data/BooksRepository.kt)
+构建可安装的 Debug APK：
 
-### 2) 封面缩略图（性能优化）
+```powershell
+.\gradlew.bat :app:assembleDebug
+```
 
-- 缩略图来自第 1 页渲染结果，采用两级缓存：
-  - 内存 LRU：滚动书架更顺滑
-  - 磁盘缓存：再次进入书架几乎秒开（缓存目录位于 app cache）
-- 缩略图生成带并发限流，避免同时渲染大量 PDF 导致卡顿。
+APK 输出位置：`app/build/outputs/apk/debug/app-debug.apk`。Debug APK 使用本机 Android Debug 签名，不适合作为正式商店发布包。正式发布需要配置并妥善保管发布签名密钥。
 
-相关代码：
-- [PdfThumbnailCache.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/ui/PdfThumbnailCache.kt)
-- [BookshelfScreen.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/ui/BookshelfScreen.kt)
+## 已知限制
 
-### 3) 阅读渲染与缩放
-
-- 使用 `PdfRenderer` 按页渲染 Bitmap 并在 Compose 中显示。
-- `PdfRenderer` 同时只能打开一个 `Page`：渲染时用互斥锁串行化 `openPage/render/close`，避免崩溃（Current page not closed）。
-- 缩放时通过调整内容宽度来放大页面，只有在 `zoom > 1` 时启用横向滚动，避免出现“内容超出/露白边”的问题。
-
-相关代码：
-- [ReaderScreen.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/ui/ReaderScreen.kt)
-
-### 4) 日夜模式与全屏
-
-- 日夜模式：
-  - Compose 侧切换 `lightColorScheme/darkColorScheme`
-  - PDF 页面使用颜色矩阵做反色，获得黑底效果
-- 全屏：
-  - 隐藏系统栏并允许内容延伸到挖孔/刘海区域
-  - 全屏下不显示顶部标题栏，单击页面显示底部控制条
-
-相关代码：
-- [SettingsRepository.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/data/SettingsRepository.kt)
-- [ReaderScreen.kt](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/java/com/example/pdfreader/ui/ReaderScreen.kt)
-- [themes.xml](file:///d:/bytedance/workspace/Pdf_Reader/app/src/main/res/values/themes.xml)
-
-## 构建
-
-- Android Studio：Giraffe/或更新版本
-- JDK：17
-- minSdk：29
-
-打开工程后执行 Gradle Sync，然后运行到真机/模拟器即可。
-
-## 已知说明
-
-- 不同厂商 ROM 对沉浸式手势条/系统栏行为可能略有差异，已使用推荐方式尽可能做到“全屏铺满”。
+- 扫描件的横排文字来自 OCR。OCR 错字需要在阅读器中逐页校正；页面没有文字层时无法重排文字。
+- 横版跨页在 OCR 横排模式下暂不支持拆成左右两半重排，需切回原始页面模式。
+- 页序互换按相邻 PDF 页配对，遇到封面、插页或扫描顺序特殊的书籍时可能需要关闭或调整阅读设置。
+- 不同 Android 厂商对沉浸式系统栏和手势区域的表现可能略有差异。
