@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -42,10 +43,30 @@ class MainActivity : ComponentActivity() {
                     val db = remember { AppDatabase.get(context) }
                     val repo = remember { BooksRepository(context, db.bookDao()) }
                     var importUri by remember { mutableStateOf<Uri?>(null) }
+                    var relinkUri by remember { mutableStateOf<Uri?>(null) }
+                    var pendingRelinkBookId by remember { mutableStateOf<Long?>(null) }
                     val openDoc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                         if (uri != null) {
-                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            importUri = uri
+                            runCatching {
+                                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            if (pendingRelinkBookId != null) relinkUri = uri else importUri = uri
+                        } else {
+                            pendingRelinkBookId = null
+                        }
+                    }
+                    LaunchedEffect(relinkUri, pendingRelinkBookId) {
+                        val uri = relinkUri
+                        val targetId = pendingRelinkBookId
+                        if (uri != null && targetId != null) {
+                            val relinked = repo.relinkBook(targetId, uri)
+                            Toast.makeText(
+                                context,
+                                if (relinked) "文件位置已更新" else "无法读取此 PDF，请选择有效文件",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            relinkUri = null
+                            pendingRelinkBookId = null
                         }
                     }
                     LaunchedEffect(importUri) {
@@ -66,6 +87,10 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onOpen = { id ->
                                     nav.navigate("reader/$id")
+                                },
+                                onRelink = { id ->
+                                    pendingRelinkBookId = id
+                                    openDoc.launch(arrayOf("application/pdf"))
                                 }
                             )
                         }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -45,11 +46,14 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
@@ -79,6 +83,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.pdfreader.data.Bookmark
 import com.example.pdfreader.data.BooksRepository
 import com.example.pdfreader.data.SettingsRepository
 import androidx.core.view.WindowCompat
@@ -93,8 +98,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
+import com.github.houbb.opencc4j.util.ZhConverterUtil
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
@@ -124,6 +132,20 @@ fun ReaderScreen(
     val darkMode by settings.darkMode.collectAsState()
     val fullScreen by settings.fullScreen.collectAsState()
     val pagedMode by settings.pagedMode.collectAsState()
+    var reflowTextMode by remember(bookId) {
+        mutableStateOf(settings.reflowTextForBook(bookId))
+    }
+    var simplifiedChinese by remember(bookId) {
+        mutableStateOf(settings.simplifiedChineseForBook(bookId))
+    }
+    val toggleSimplifiedChinese = {
+        simplifiedChinese = !simplifiedChinese
+        settings.setSimplifiedChineseForBook(bookId, simplifiedChinese)
+    }
+    val toggleReflowTextMode = {
+        reflowTextMode = !reflowTextMode
+        settings.setReflowTextForBook(bookId, reflowTextMode)
+    }
     var overlayVisible by remember(fullScreen) { mutableStateOf(false) }
     var optionsMenuExpanded by remember { mutableStateOf(false) }
     var boxWidthPx by remember { mutableStateOf(0) }
@@ -202,6 +224,14 @@ fun ReaderScreen(
         return
     }
     val uri = Uri.parse(book!!.uri)
+    val bookmarks by repo.bookmarks(bookId).collectAsState(initial = emptyList())
+    var showBookmarksDialog by remember(bookId) { mutableStateOf(false) }
+    var showCorrectionDialog by remember(bookId) { mutableStateOf(false) }
+    var correctionPageIndex by remember(bookId) { mutableStateOf(0) }
+    var correctionText by remember(bookId) { mutableStateOf("") }
+    var correctionError by remember(bookId) { mutableStateOf<String?>(null) }
+    var showPageJumpDialog by remember(bookId) { mutableStateOf(false) }
+    var pageJumpInput by remember(bookId) { mutableStateOf("") }
     var usePairSwap by remember(bookId) {
         mutableStateOf(settings.pairSwapForBook(bookId))
     }
@@ -211,16 +241,39 @@ fun ReaderScreen(
         settings.setPairSwapForBook(bookId, enabled)
     }
     val resolver = context.contentResolver
+    var rendererLoadFailed by remember(uri) { mutableStateOf(false) }
     val renderHandleState = produceState<PdfRenderHandle?>(initialValue = null, key1 = uri) {
-        value = withContext(Dispatchers.IO) {
-            val pfd = resolver.openFileDescriptor(uri, "r") ?: return@withContext null
-            PdfRenderHandle(pfd, PdfRenderer(pfd))
+        val openedHandle = withContext(Dispatchers.IO) {
+            var pfd: ParcelFileDescriptor? = null
+            try {
+                val openedPfd = resolver.openFileDescriptor(uri, "r") ?: return@withContext null
+                pfd = openedPfd
+                PdfRenderHandle(openedPfd, PdfRenderer(openedPfd))
+            } catch (e: java.io.IOException) {
+                runCatching { pfd?.close() }
+                null
+            } catch (e: SecurityException) {
+                runCatching { pfd?.close() }
+                null
+            } catch (e: IllegalArgumentException) {
+                runCatching { pfd?.close() }
+                null
+            } catch (e: IllegalStateException) {
+                runCatching { pfd?.close() }
+                null
+            }
         }
+        value = openedHandle
+        rendererLoadFailed = openedHandle == null
     }
     val renderHandle = renderHandleState.value
     val renderer = renderHandle?.renderer
     val renderMutex = remember(uri) { Mutex() }
+    val textMutex = remember(uri) { Mutex() }
     val pageCache = remember(uri) { PageRenderCache() }
+    LaunchedEffect(reflowTextMode) {
+        if (reflowTextMode) pageCache.clearBitmaps()
+    }
     DisposableEffect(renderHandle) {
         val handle = renderHandle
         onDispose {
@@ -237,6 +290,7 @@ fun ReaderScreen(
         }
     }
     // Each reading page is one PDF page, or one half of a landscape spread.
+    var pageSlicesReady by remember(renderer, usePairSwap) { mutableStateOf(false) }
     val slicesState = produceState<List<PageSlice>>(initialValue = emptyList(), key1 = renderer, key2 = usePairSwap) {
         if (renderer == null) {
             value = emptyList()
@@ -245,22 +299,40 @@ fun ReaderScreen(
             val cached = sliceCache[key]
             if (cached != null) {
                 value = cached
+                pageSlicesReady = true
             } else {
                 val built = buildPageSlices(renderer, renderMutex, usePairSwap) { partial ->
                     value = partial
                 }
                 value = built
                 if (built.isNotEmpty()) sliceCache[key] = built
+                pageSlicesReady = built.isNotEmpty()
             }
         }
     }
     val slices = slicesState.value
     val pageCount = slices.size
+    var readingPositionRestored by remember(bookId) { mutableStateOf(false) }
+    LaunchedEffect(book?.lastOpenedPage, pageSlicesReady, pageCount) {
+        val loadedBook = book
+        if (!readingPositionRestored && loadedBook != null && pageSlicesReady && pageCount > 0) {
+            val savedIndex = loadedBook.lastOpenedPage.coerceIn(0, pageCount - 1)
+            state.scrollToItem(savedIndex)
+            readingPositionRestored = true
+        }
+    }
     val currentIndex = state.firstVisibleItemIndex
-    LaunchedEffect(currentIndex, pageCount) {
-        if (pageCount > 0) repo.updateLastPage(bookId, currentIndex, pageCount)
+    LaunchedEffect(currentIndex, pageCount, pageSlicesReady, readingPositionRestored) {
+        if (pageSlicesReady && readingPositionRestored && pageCount > 0) {
+            repo.updateLastPage(bookId, currentIndex.coerceIn(0, pageCount - 1), pageCount)
+        }
     }
     var doc by remember(uri) { mutableStateOf<PDDocument?>(null) }
+    LaunchedEffect(uri, reflowTextMode) {
+        if (reflowTextMode && doc == null) {
+            doc = loadPdfTextDocument(context, uri)
+        }
+    }
     DisposableEffect(uri) {
         onDispose {
             doc?.close()
@@ -274,6 +346,36 @@ fun ReaderScreen(
             doc?.close()
             doc = null
         }
+    }
+
+    val editCurrentText: () -> Unit = {
+        val slice = slices.getOrNull(currentIndex)
+        if (slice != null && slice.part == PagePart.FULL) {
+            scope.launch {
+                val textDocument = doc ?: loadPdfTextDocument(context, uri).also { doc = it }
+                val savedCorrection = repo.pageTextCorrection(bookId, slice.pageIndex)
+                val initialText = savedCorrection ?: if (textDocument != null) {
+                    withContext(Dispatchers.IO) {
+                        textMutex.withLock { extractPageTextInReadingLines(textDocument, slice.pageIndex) }
+                    }
+                } else {
+                    ""
+                }
+                correctionPageIndex = slice.pageIndex
+                correctionText = initialText
+                correctionError = if (textDocument == null) "无法读取此页文字层。" else null
+                showCorrectionDialog = true
+            }
+        }
+    }
+    val addCurrentBookmark: () -> Unit = {
+        scope.launch {
+            repo.addBookmark(bookId, currentIndex, "第 ${currentIndex + 1} 页")
+        }
+    }
+    val openPageJump: () -> Unit = {
+        pageJumpInput = (currentIndex + 1).toString()
+        showPageJumpDialog = true
     }
 
     LaunchedEffect(fullScreen, overlayVisible, optionsMenuExpanded) {
@@ -320,6 +422,8 @@ fun ReaderScreen(
                             onExpandedChange = { optionsMenuExpanded = it },
                             fullScreen = fullScreen,
                             pagedMode = pagedMode,
+                            reflowTextMode = reflowTextMode,
+                            simplifiedChinese = simplifiedChinese,
                             pairSwap = usePairSwap,
                             showPairSwap = true,
                             zoom = zoom,
@@ -327,11 +431,17 @@ fun ReaderScreen(
                             speaking = speaking,
                             onToggleFullScreen = { settings.toggleFullScreen() },
                             onTogglePagedMode = { settings.togglePagedMode() },
+                            onToggleReflowTextMode = toggleReflowTextMode,
+                            onToggleSimplifiedChinese = toggleSimplifiedChinese,
                             onTogglePairSwap = togglePairSwap,
                             onZoomOut = { settings.setZoom(zoom - 0.25f) },
                             onZoomIn = { settings.setZoom(zoom + 0.25f) },
                             onToggleDarkMode = { settings.toggleDarkMode() },
-                            onToggleSpeech = toggleSpeech
+                            onToggleSpeech = toggleSpeech,
+                            onAddBookmark = addCurrentBookmark,
+                            onShowBookmarks = { showBookmarksDialog = true },
+                            onEditCurrentText = editCurrentText,
+                            onJumpToPage = openPageJump
                         )
                     }
                 )
@@ -369,7 +479,24 @@ fun ReaderScreen(
         ) {
             val viewportWidthDp = maxWidth
 
-            if (pagedMode) {
+            if (reflowTextMode) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    state = state,
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp)
+                ) {
+                    items(slices) { slice ->
+                        ReflowedTextPage(
+                            document = doc,
+                            slice = slice,
+                            textMutex = textMutex,
+                            repository = repo,
+                            bookId = bookId,
+                            simplifiedChinese = simplifiedChinese
+                        )
+                    }
+                }
+            } else if (pagedMode) {
                 // One page fills the viewport; readers move through pages with vertical scrolling.
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -410,22 +537,33 @@ fun ReaderScreen(
                         contentPadding = if (fullScreen) PaddingValues(0.dp) else PaddingValues(8.dp)
                     ) {
                         items(slices) { slice ->
-                            val initial = pageCache.getBitmap(slice.cacheKey(targetWidthPx))
-                            val bitmapState = produceState<Bitmap?>(initialValue = initial, key1 = slice, key2 = targetWidthPx) {
-                                value = renderPageBitmap(renderer, slice, renderMutex, targetWidthPx, pageCache)
-                            }
-                            val bmp = bitmapState.value
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentScale = ContentScale.FillWidth,
-                                    colorFilter = pageColorFilter
-                                )
-                            }
+                            ProgressivePageImage(
+                                renderer = renderer,
+                                slice = slice,
+                                renderMutex = renderMutex,
+                                cache = pageCache,
+                                targetWidthPx = targetWidthPx,
+                                modifier = Modifier.fillMaxWidth(),
+                                contentScale = ContentScale.FillWidth,
+                                colorFilter = pageColorFilter
+                            )
                         }
                     }
+                }
+            }
+
+            if (rendererLoadFailed) {
+                Surface(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp
+                ) {
+                    Text(
+                        text = "无法打开此 PDF。文件可能已移动或删除，请返回书架重新导入。",
+                        modifier = Modifier.padding(20.dp),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             }
 
@@ -453,6 +591,8 @@ fun ReaderScreen(
                         onExpandedChange = { optionsMenuExpanded = it },
                         fullScreen = fullScreen,
                         pagedMode = pagedMode,
+                        reflowTextMode = reflowTextMode,
+                        simplifiedChinese = simplifiedChinese,
                         pairSwap = usePairSwap,
                         showPairSwap = true,
                         zoom = zoom,
@@ -460,17 +600,256 @@ fun ReaderScreen(
                         speaking = speaking,
                         onToggleFullScreen = { settings.toggleFullScreen() },
                         onTogglePagedMode = { settings.togglePagedMode() },
+                        onToggleReflowTextMode = toggleReflowTextMode,
+                        onToggleSimplifiedChinese = toggleSimplifiedChinese,
                         onTogglePairSwap = togglePairSwap,
                         onZoomOut = { settings.setZoom(zoom - 0.25f) },
                         onZoomIn = { settings.setZoom(zoom + 0.25f) },
                         onToggleDarkMode = { settings.toggleDarkMode() },
-                        onToggleSpeech = toggleSpeech
+                        onToggleSpeech = toggleSpeech,
+                        onAddBookmark = addCurrentBookmark,
+                        onShowBookmarks = { showBookmarksDialog = true },
+                        onEditCurrentText = editCurrentText,
+                        onJumpToPage = openPageJump
                     )
                 }
             }
         }
     }
+
+    if (showBookmarksDialog) {
+        AlertDialog(
+            onDismissRequest = { showBookmarksDialog = false },
+            title = { Text("书签") },
+            text = {
+                if (bookmarks.isEmpty()) {
+                    Text("还没有书签")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                        items(bookmarks, key = { it.id }) { bookmark ->
+                            androidx.compose.foundation.layout.Column {
+                                TextButton(onClick = {
+                                    showBookmarksDialog = false
+                                    scope.launch {
+                                        if (pageCount > 0) state.animateScrollToItem(bookmark.pageIndex.coerceIn(0, pageCount - 1))
+                                    }
+                                }) {
+                                    Text("${bookmark.label}  (${bookmark.pageIndex + 1})")
+                                }
+                                TextButton(onClick = {
+                                    scope.launch { repo.deleteBookmark(bookId, bookmark.id) }
+                                }) {
+                                    Text("删除书签")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBookmarksDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showPageJumpDialog) {
+        AlertDialog(
+            onDismissRequest = { showPageJumpDialog = false },
+            title = { Text("跳转到页码") },
+            text = {
+                OutlinedTextField(
+                    value = pageJumpInput,
+                    onValueChange = { pageJumpInput = it.filter(Char::isDigit) },
+                    label = { Text("页码（1–$pageCount）") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = pageJumpInput.toIntOrNull()
+                    if (target != null && target in 1..pageCount) {
+                        showPageJumpDialog = false
+                        scope.launch { state.animateScrollToItem(target - 1) }
+                    }
+                }) { Text("跳转") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPageJumpDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showCorrectionDialog) {
+        AlertDialog(
+            onDismissRequest = { showCorrectionDialog = false },
+            title = { Text("校正第 ${correctionPageIndex + 1} 个 PDF 页面的文字") },
+            text = {
+                androidx.compose.foundation.layout.Column {
+                    correctionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    OutlinedTextField(
+                        value = correctionText,
+                        onValueChange = { correctionText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 10,
+                        maxLines = 18,
+                        label = { Text("修改 OCR 识别结果") }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        repo.savePageTextCorrection(bookId, correctionPageIndex, correctionText)
+                        showCorrectionDialog = false
+                    }
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                androidx.compose.foundation.layout.Row {
+                    TextButton(onClick = {
+                        scope.launch {
+                            repo.deletePageTextCorrection(bookId, correctionPageIndex)
+                            showCorrectionDialog = false
+                        }
+                    }) { Text("恢复 OCR") }
+                    TextButton(onClick = { showCorrectionDialog = false }) { Text("取消") }
+                }
+            }
+        )
+    }
 }
+
+@Composable
+private fun ReflowedTextPage(
+    document: PDDocument?,
+    slice: PageSlice,
+    textMutex: Mutex,
+    repository: BooksRepository,
+    bookId: Long,
+    simplifiedChinese: Boolean
+) {
+    val correction by repository.observePageTextCorrection(bookId, slice.pageIndex).collectAsState(initial = null)
+    val pageText = produceState<String?>(initialValue = null, document, slice, textMutex) {
+        value = when {
+            slice.part != PagePart.FULL -> "横版跨页暂不支持文字重排，请切回原始页面阅读。"
+            document == null -> null
+            else -> withContext(Dispatchers.IO) {
+                textMutex.withLock {
+                    extractPageTextInReadingLines(document, slice.pageIndex)
+                }
+            }
+        }
+    }
+    val rawText = correction?.text ?: pageText.value
+    val displayedText = produceState<String?>(null, rawText, simplifiedChinese) {
+        value = if (rawText == null || !simplifiedChinese) {
+            rawText
+        } else {
+            withContext(Dispatchers.Default) { ZhConverterUtil.toSimple(rawText) }
+        }
+    }
+    Text(
+        text = displayedText.value ?: "正在加载文字…",
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 28.dp),
+        style = MaterialTheme.typography.bodyLarge
+    )
+}
+
+/** Rebuilds visual lines from character coordinates instead of trusting OCR newlines.
+ * PDFBox often emits every vertically typeset Chinese glyph as a separate text line.
+ */
+private class CoordinateTextStripper : PDFTextStripper() {
+    val positions = mutableListOf<TextPosition>()
+
+    override fun processTextPosition(text: TextPosition) {
+        val unicode = text.unicode
+        if (!unicode.isNullOrBlank()) positions += text
+        super.processTextPosition(text)
+    }
+}
+
+private data class PositionedLine(var coordinate: Float, val glyphs: MutableList<TextPosition>, var count: Int = 1)
+
+private fun groupPositions(
+    positions: List<TextPosition>,
+    coordinate: (TextPosition) -> Float
+): List<PositionedLine> {
+    val groups = mutableListOf<PositionedLine>()
+    for (position in positions.sortedBy(coordinate)) {
+        val value = coordinate(position)
+        val tolerance = maxOf(2f, position.fontSizeInPt * 0.4f)
+        val match = groups.minByOrNull { kotlin.math.abs(it.coordinate - value) }
+            ?.takeIf { kotlin.math.abs(it.coordinate - value) <= tolerance }
+        if (match != null) {
+            match.glyphs.add(position)
+            match.coordinate = (match.coordinate * match.count + value) / (match.count + 1)
+            match.count += 1
+        } else {
+            groups += PositionedLine(value, mutableListOf(position))
+        }
+    }
+    return groups
+}
+
+private fun TextPosition.isPunctuationGlyph(): Boolean {
+    val value = unicode?.trim().orEmpty()
+    if (value.isEmpty()) return true
+    return value.codePoints().allMatch { codePoint ->
+        val type = Character.getType(codePoint)
+        type == Character.CONNECTOR_PUNCTUATION.toInt() ||
+                type == Character.DASH_PUNCTUATION.toInt() ||
+                type == Character.START_PUNCTUATION.toInt() ||
+                type == Character.END_PUNCTUATION.toInt() ||
+                type == Character.INITIAL_QUOTE_PUNCTUATION.toInt() ||
+                type == Character.FINAL_QUOTE_PUNCTUATION.toInt() ||
+                type == Character.OTHER_PUNCTUATION.toInt()
+    }
+}
+
+/** Extracts visual rows from a page. Vertical columns are read right-to-left and top-to-bottom,
+ * then each column becomes one horizontal row. Horizontal text pages retain normal line ordering. */
+private fun extractPageTextInReadingLines(document: PDDocument, pageIndex: Int): String {
+    val stripper = CoordinateTextStripper().apply {
+        startPage = pageIndex + 1
+        endPage = pageIndex + 1
+        sortByPosition = false
+    }
+    stripper.getText(document)
+    val positions = stripper.positions.filter { it.unicode?.isNotBlank() == true }
+    if (positions.isEmpty()) return "此页没有可提取的文字。可能是纯图片页面，请切回原始页面阅读。"
+
+    val xColumns = groupPositions(positions) { it.x + it.width / 2f }
+    val yLines = groupPositions(positions) { it.y + it.height / 2f }
+    val verticalLayout = xColumns.size < yLines.size
+    val lines = if (verticalLayout) {
+        val textColumns = xColumns.filter { column -> column.glyphs.any { !it.isPunctuationGlyph() } }
+        val punctuationColumns = xColumns.filter { column -> column.glyphs.all { it.isPunctuationGlyph() } }
+        // Some OCR layers place vertical punctuation just outside its text column. Reattach those
+        // marks to the nearest real column; sorting by y below restores their inline position.
+        for (punctuationColumn in punctuationColumns) {
+            val nearestTextColumn = textColumns.minByOrNull {
+                kotlin.math.abs(it.coordinate - punctuationColumn.coordinate)
+            }
+            if (nearestTextColumn != null) nearestTextColumn.glyphs.addAll(punctuationColumn.glyphs)
+        }
+        textColumns.sortedByDescending { it.coordinate }.map { column ->
+            column.glyphs.sortedBy { it.y }.joinToString("") { it.unicode.orEmpty() }.trim()
+        }
+    } else {
+        yLines.sortedBy { it.coordinate }.map { line ->
+            line.glyphs.sortedBy { it.x }.joinToString("") { it.unicode.orEmpty() }.trim()
+        }
+    }.filter { it.isNotEmpty() }
+
+    return if (lines.isEmpty()) {
+        "此页没有可提取的文字。可能是纯图片页面，请切回原始页面阅读。"
+    } else {
+        lines.joinToString("\n")
+    }
+}
+
 
 @Composable
 private fun ReaderOptionsMenu(
@@ -478,6 +857,8 @@ private fun ReaderOptionsMenu(
     onExpandedChange: (Boolean) -> Unit,
     fullScreen: Boolean,
     pagedMode: Boolean,
+    reflowTextMode: Boolean,
+    simplifiedChinese: Boolean,
     pairSwap: Boolean,
     showPairSwap: Boolean,
     zoom: Float,
@@ -485,11 +866,17 @@ private fun ReaderOptionsMenu(
     speaking: Boolean,
     onToggleFullScreen: () -> Unit,
     onTogglePagedMode: () -> Unit,
+    onToggleReflowTextMode: () -> Unit,
+    onToggleSimplifiedChinese: () -> Unit,
     onTogglePairSwap: () -> Unit,
     onZoomOut: () -> Unit,
     onZoomIn: () -> Unit,
     onToggleDarkMode: () -> Unit,
-    onToggleSpeech: () -> Unit
+    onToggleSpeech: () -> Unit,
+    onAddBookmark: () -> Unit,
+    onShowBookmarks: () -> Unit,
+    onEditCurrentText: () -> Unit,
+    onJumpToPage: () -> Unit
 ) {
     Box {
         IconButton(onClick = { onExpandedChange(true) }) {
@@ -512,6 +899,18 @@ private fun ReaderOptionsMenu(
                 onClick = { onExpandedChange(false); onTogglePagedMode() }
             )
             DropdownMenuItem(
+                text = { Text(if (reflowTextMode) "显示原始页面" else "横排文字（OCR重排）") },
+                leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                onClick = { onExpandedChange(false); onToggleReflowTextMode() }
+            )
+            if (reflowTextMode) {
+                DropdownMenuItem(
+                    text = { Text(if (simplifiedChinese) "显示繁体中文" else "显示简体中文") },
+                    leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                    onClick = { onExpandedChange(false); onToggleSimplifiedChinese() }
+                )
+            }
+            DropdownMenuItem(
                 text = {
                     Text(
                         if (showPairSwap) {
@@ -525,6 +924,28 @@ private fun ReaderOptionsMenu(
                 enabled = showPairSwap,
                 onClick = { onExpandedChange(false); onTogglePairSwap() }
             )
+            DropdownMenuItem(
+                text = { Text("跳转到页码") },
+                leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                onClick = { onExpandedChange(false); onJumpToPage() }
+            )
+            DropdownMenuItem(
+                text = { Text("添加当前页书签") },
+                leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                onClick = { onExpandedChange(false); onAddBookmark() }
+            )
+            DropdownMenuItem(
+                text = { Text("查看书签") },
+                leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                onClick = { onExpandedChange(false); onShowBookmarks() }
+            )
+            if (reflowTextMode) {
+                DropdownMenuItem(
+                    text = { Text("校正当前页 OCR 文字") },
+                    leadingIcon = { Icon(Icons.Default.MenuBook, null) },
+                    onClick = { onExpandedChange(false); onEditCurrentText() }
+                )
+            }
             DropdownMenuItem(
                 text = { Text("缩小（${(zoom * 100).toInt()}%）") },
                 leadingIcon = { Icon(Icons.Default.ZoomOut, null) },
@@ -572,7 +993,8 @@ private data class PageSlice(val pageIndex: Int, val part: PagePart) {
  */
 private class PageRenderCache {
     val bounds = ConcurrentHashMap<PageSlice, RectF>()
-    private val bitmaps = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
+    private val maxBitmapBytes = minOf(Runtime.getRuntime().maxMemory() / 10, 24L * 1024L * 1024L).toInt()
+    private val bitmaps = object : LruCache<String, Bitmap>(maxBitmapBytes.coerceAtLeast(1)) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
@@ -580,6 +1002,10 @@ private class PageRenderCache {
 
     fun putBitmap(key: String, bitmap: Bitmap) {
         bitmaps.put(key, bitmap)
+    }
+
+    fun clearBitmaps() {
+        bitmaps.evictAll()
     }
 }
 
@@ -642,6 +1068,47 @@ private suspend fun buildPageSlices(
     }
 }
 
+private const val PREVIEW_RENDER_WIDTH_PX = 480
+
+@Composable
+private fun ProgressivePageImage(
+    renderer: PdfRenderer?,
+    slice: PageSlice,
+    renderMutex: Mutex,
+    cache: PageRenderCache,
+    targetWidthPx: Int,
+    modifier: Modifier,
+    contentScale: ContentScale,
+    colorFilter: ColorFilter?
+) {
+    val previewWidthPx = minOf(targetWidthPx, PREVIEW_RENDER_WIDTH_PX).coerceAtLeast(1)
+    val previewKey = slice.cacheKey(previewWidthPx)
+    val previewState = produceState<Bitmap?>(cache.getBitmap(previewKey), renderer, slice, previewWidthPx) {
+        value = cache.getBitmap(previewKey) ?: renderPageBitmap(renderer, slice, renderMutex, previewWidthPx, cache)
+    }
+    val preview = previewState.value
+    var fullBitmap by remember(renderer, slice, targetWidthPx) {
+        mutableStateOf(cache.getBitmap(slice.cacheKey(targetWidthPx)))
+    }
+    LaunchedEffect(preview, renderer, slice, targetWidthPx) {
+        if (preview != null && fullBitmap == null && targetWidthPx > previewWidthPx) {
+            fullBitmap = renderPageBitmap(renderer, slice, renderMutex, targetWidthPx, cache)
+        } else if (targetWidthPx <= previewWidthPx) {
+            fullBitmap = preview
+        }
+    }
+    val bitmap = fullBitmap ?: preview
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = contentScale,
+            colorFilter = colorFilter
+        )
+    }
+}
+
 @Composable
 private fun PagedPage(
     renderer: PdfRenderer?,
@@ -656,18 +1123,16 @@ private fun PagedPage(
     val zoomed = zoom > 1.001f
     val contentWidthDp = if (zoomed) viewportWidthDp * zoom else viewportWidthDp
     val targetWidthPx = with(density) { contentWidthDp.roundToPx().coerceIn(360, 2200) }
-    val initial = cache.getBitmap(slice.cacheKey(targetWidthPx))
-    val bitmapState = produceState<Bitmap?>(initialValue = initial, renderer, slice, targetWidthPx) {
-        value = renderPageBitmap(renderer, slice, renderMutex, targetWidthPx, cache)
-    }
-    val bmp = bitmapState.value ?: return
     val horizontalState = rememberScrollState()
     val verticalState = rememberScrollState()
 
     if (!zoomed) {
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = null,
+        ProgressivePageImage(
+            renderer = renderer,
+            slice = slice,
+            renderMutex = renderMutex,
+            cache = cache,
+            targetWidthPx = targetWidthPx,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,
             colorFilter = colorFilter
@@ -679,9 +1144,12 @@ private fun PagedPage(
                 .horizontalScroll(horizontalState, reverseScrolling = true)
                 .verticalScroll(verticalState)
         ) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = null,
+            ProgressivePageImage(
+                renderer = renderer,
+                slice = slice,
+                renderMutex = renderMutex,
+                cache = cache,
+                targetWidthPx = targetWidthPx,
                 modifier = Modifier.width(contentWidthDp),
                 contentScale = ContentScale.FillWidth,
                 colorFilter = colorFilter
@@ -808,9 +1276,19 @@ private fun speakCurrentPage(tts: TextToSpeech, doc: PDDocument?, page: Int) {
 
 private suspend fun loadPdfTextDocument(context: Context, uri: Uri): PDDocument? {
     return withContext(Dispatchers.IO) {
-        PDFBoxResourceLoader.init(context)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            PDDocument.load(input)
+        try {
+            PDFBoxResourceLoader.init(context)
+            val scratchDir = java.io.File(context.cacheDir, "pdfbox_scratch").apply { mkdirs() }
+            val memorySettings = MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                PDDocument.load(input, memorySettings)
+            }
+        } catch (e: java.io.IOException) {
+            null
+        } catch (e: SecurityException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
         }
     }
 }

@@ -35,7 +35,23 @@ class SettingsRepository(context: Context) {
         prefs.edit().putBoolean(pairSwapBookKey(bookId), enabled).apply()
     }
 
+    fun reflowTextForBook(bookId: Long, defaultValue: Boolean = false): Boolean =
+        prefs.getBoolean(reflowTextBookKey(bookId), defaultValue)
+
+    fun setReflowTextForBook(bookId: Long, enabled: Boolean) {
+        prefs.edit().putBoolean(reflowTextBookKey(bookId), enabled).apply()
+    }
+
+    fun simplifiedChineseForBook(bookId: Long, defaultValue: Boolean = false): Boolean =
+        prefs.getBoolean(simplifiedChineseBookKey(bookId), defaultValue)
+
+    fun setSimplifiedChineseForBook(bookId: Long, enabled: Boolean) {
+        prefs.edit().putBoolean(simplifiedChineseBookKey(bookId), enabled).apply()
+    }
+
     private fun pairSwapBookKey(bookId: Long) = "pair_swap_book_$bookId"
+    private fun reflowTextBookKey(bookId: Long) = "reflow_text_book_$bookId"
+    private fun simplifiedChineseBookKey(bookId: Long) = "simplified_chinese_book_$bookId"
 
     fun setDarkMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_MODE, enabled).apply()

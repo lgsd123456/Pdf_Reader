@@ -19,6 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -34,6 +37,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,7 +55,8 @@ fun BookshelfScreen(
     repo: BooksRepository,
     settings: SettingsRepository,
     onImport: () -> Unit,
-    onOpen: (Long) -> Unit
+    onOpen: (Long) -> Unit,
+    onRelink: (Long) -> Unit
 ) {
     val books by repo.books().collectAsState(initial = emptyList())
     val darkMode by settings.darkMode.collectAsState()
@@ -88,7 +93,11 @@ fun BookshelfScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(books) { book ->
-                    BookItem(book = book, onClick = { onOpen(book.id) })
+                    BookItem(
+                        book = book,
+                        onClick = { onOpen(book.id) },
+                        onRelink = { onRelink(book.id) }
+                    )
                 }
             }
         }
@@ -96,8 +105,9 @@ fun BookshelfScreen(
 }
 
 @Composable
-fun BookItem(book: Book, onClick: () -> Unit) {
+fun BookItem(book: Book, onClick: () -> Unit, onRelink: () -> Unit) {
     val context = LocalContext.current
+    var menuExpanded by remember(book.id) { androidx.compose.runtime.mutableStateOf(false) }
     Surface(
         modifier = Modifier
             .clickable { onClick() }
@@ -145,6 +155,23 @@ fun BookItem(book: Book, onClick: () -> Unit) {
                     Text(
                         "进度 ${book.lastOpenedPage + 1}/${book.totalPages.coerceAtLeast(1)}",
                         style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+            Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "书籍选项")
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("重新定位 PDF 文件") },
+                        onClick = {
+                            menuExpanded = false
+                            onRelink()
+                        }
                     )
                 }
             }

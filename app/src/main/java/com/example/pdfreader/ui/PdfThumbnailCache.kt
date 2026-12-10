@@ -61,9 +61,11 @@ suspend fun loadPdfThumbnail(
 
             val generated = generatePdfThumbnail(context, uriString, widthBucket)
             if (generated != null) {
-                file.parentFile?.mkdirs()
-                file.outputStream().use { out ->
-                    generated.compress(Bitmap.CompressFormat.PNG, 90, out)
+                runCatching {
+                    file.parentFile?.mkdirs()
+                    file.outputStream().use { out ->
+                        generated.compress(Bitmap.CompressFormat.PNG, 90, out)
+                    }
                 }
                 PdfThumbnailCache.put(key, generated)
             }
@@ -79,28 +81,35 @@ private fun thumbnailFile(context: Context, uriString: String, widthBucket: Int)
 }
 
 private fun generatePdfThumbnail(context: Context, uriString: String, targetWidthPx: Int): Bitmap? {
-    val resolver: ContentResolver = context.contentResolver
-    val uri = Uri.parse(uriString)
-    val pfd = resolver.openFileDescriptor(uri, "r") ?: return null
-    val renderer = PdfRenderer(pfd)
-    try {
-        if (renderer.pageCount <= 0) return null
-        val page = renderer.openPage(0)
-        try {
-            val scale = targetWidthPx.toFloat() / page.width.toFloat()
-            val targetHeightPx = (page.height * scale).toInt().coerceAtLeast(1)
-            val bitmap = Bitmap.createBitmap(
-                targetWidthPx.coerceAtLeast(1),
-                targetHeightPx,
-                Bitmap.Config.ARGB_8888
-            )
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            return bitmap
-        } finally {
-            page.close()
+    return try {
+        val resolver: ContentResolver = context.contentResolver
+        val uri = Uri.parse(uriString)
+        val pfd = resolver.openFileDescriptor(uri, "r") ?: return null
+        pfd.use { descriptor ->
+            PdfRenderer(descriptor).use { renderer ->
+                if (renderer.pageCount <= 0) return null
+                renderer.openPage(0).use { page ->
+                    val scale = targetWidthPx.toFloat() / page.width.toFloat()
+                    val targetHeightPx = (page.height * scale).toInt().coerceAtLeast(1)
+                    val bitmap = Bitmap.createBitmap(
+                        targetWidthPx.coerceAtLeast(1),
+                        targetHeightPx,
+                        Bitmap.Config.ARGB_8888
+                    )
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                }
+            }
         }
-    } finally {
-        renderer.close()
-        pfd.close()
+    } catch (e: java.io.FileNotFoundException) {
+        null
+    } catch (e: java.io.IOException) {
+        null
+    } catch (e: SecurityException) {
+        null
+    } catch (e: IllegalArgumentException) {
+        null
+    } catch (e: IllegalStateException) {
+        null
     }
 }

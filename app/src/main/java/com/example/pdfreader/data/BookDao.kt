@@ -26,4 +26,25 @@ interface BookDao {
 
     @Query("DELETE FROM books WHERE id = :id")
     suspend fun delete(id: Long)
+
+    @Query("SELECT * FROM page_text_corrections WHERE bookId = :bookId AND pageIndex = :pageIndex")
+    suspend fun getPageTextCorrection(bookId: Long, pageIndex: Int): PageTextCorrection?
+
+    @Query("SELECT * FROM page_text_corrections WHERE bookId = :bookId AND pageIndex = :pageIndex")
+    fun observePageTextCorrection(bookId: Long, pageIndex: Int): Flow<PageTextCorrection?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun savePageTextCorrection(correction: PageTextCorrection)
+
+    @Query("DELETE FROM page_text_corrections WHERE bookId = :bookId AND pageIndex = :pageIndex")
+    suspend fun deletePageTextCorrection(bookId: Long, pageIndex: Int)
+
+    @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY createdAt DESC")
+    fun observeBookmarks(bookId: Long): Flow<List<Bookmark>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBookmark(bookmark: Bookmark)
+
+    @Query("DELETE FROM bookmarks WHERE id = :bookmarkId AND bookId = :bookId")
+    suspend fun deleteBookmark(bookId: Long, bookmarkId: Long)
 }

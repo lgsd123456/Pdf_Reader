@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 class BooksRepository(private val context: Context, private val dao: BookDao) {
     fun books(): Flow<List<Book>> = dao.observeAll()
     fun book(id: Long): Flow<Book?> = dao.observeById(id)
+    fun bookmarks(bookId: Long): Flow<List<Bookmark>> = dao.observeBookmarks(bookId)
 
     suspend fun addFromUri(uri: Uri): Long {
         val resolver = context.contentResolver
@@ -34,6 +35,42 @@ class BooksRepository(private val context: Context, private val dao: BookDao) {
         }
     }
 
+    suspend fun relinkBook(id: Long, uri: Uri): Boolean {
+        val current = dao.getById(id) ?: return false
+        val totalPages = try {
+            queryPageCount(context.contentResolver, uri)
+        } catch (_: Exception) {
+            0
+        }
+        if (totalPages <= 0) return false
+        dao.update(current.copy(uri = uri.toString()))
+        return true
+    }
+
+    suspend fun pageTextCorrection(bookId: Long, pageIndex: Int): String? =
+        dao.getPageTextCorrection(bookId, pageIndex)?.text
+
+    fun observePageTextCorrection(bookId: Long, pageIndex: Int): Flow<PageTextCorrection?> =
+        dao.observePageTextCorrection(bookId, pageIndex)
+
+    suspend fun savePageTextCorrection(bookId: Long, pageIndex: Int, text: String) {
+        dao.savePageTextCorrection(PageTextCorrection(bookId, pageIndex, text))
+    }
+
+    suspend fun deletePageTextCorrection(bookId: Long, pageIndex: Int) {
+        dao.deletePageTextCorrection(bookId, pageIndex)
+    }
+
+    suspend fun addBookmark(bookId: Long, pageIndex: Int, label: String) {
+        dao.insertBookmark(
+            Bookmark(bookId = bookId, pageIndex = pageIndex, label = label, createdAt = System.currentTimeMillis())
+        )
+    }
+
+    suspend fun deleteBookmark(bookId: Long, bookmarkId: Long) {
+        dao.deleteBookmark(bookId, bookmarkId)
+    }
+
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             val index = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -44,15 +81,16 @@ class BooksRepository(private val context: Context, private val dao: BookDao) {
 
     private suspend fun queryPageCount(resolver: ContentResolver, uri: Uri): Int {
         return withContext(Dispatchers.IO) {
-            val pfd = resolver.openFileDescriptor(uri, "r") ?: return@withContext 0
-            val renderer = android.graphics.pdf.PdfRenderer(pfd)
             try {
-                renderer.pageCount
-            } finally {
-                renderer.close()
-                pfd.close()
+                val pfd = resolver.openFileDescriptor(uri, "r") ?: return@withContext 0
+                pfd.use { descriptor ->
+                    android.graphics.pdf.PdfRenderer(descriptor).use { renderer ->
+                        renderer.pageCount
+                    }
+                }
+            } catch (_: Exception) {
+                0
             }
         }
     }
-
 }
